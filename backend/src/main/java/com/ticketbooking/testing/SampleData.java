@@ -7,6 +7,7 @@ import com.ticketbooking.event.EventQueries;
 import com.ticketbooking.event.SeatLayout;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -15,11 +16,13 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.locks.LockSupport;
 import java.util.stream.IntStream;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -36,6 +39,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 @RequiredArgsConstructor
 public class SampleData implements ApplicationRunner {
     private static final String PASSWORD = "Password@123";
+    private static final int RESET_ATTEMPTS = 20;
 
     private final JdbcClient db;
     private final AppProperties props;
@@ -64,10 +68,7 @@ public class SampleData implements ApplicationRunner {
             throw new IllegalStateException("Sample data is only for test mode");
         }
         controls.clear();
-        tx.executeWithoutResult(s -> {
-            db.sql("truncate ticket_scans, refunds, payments, booking_seats, bookings, coupons, shows, events, venues, users").update();
-            fill();
-        });
+        reload();
         try (var keys = redis.scan(ScanOptions.scanOptions().match("ticketbooking:hold:*").count(500).build())) {
             List<String> found = new ArrayList<>();
             keys.forEachRemaining(found::add);
@@ -76,6 +77,36 @@ public class SampleData implements ApplicationRunner {
             }
         }
         log.info("Sample data loaded");
+    }
+
+    /**
+     * Emails and background jobs may still be reading the tables, and truncate would deadlock with them.
+     * So it gives up quickly, which lets them finish, and then tries again.
+     */
+    private void reload() {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                tx.executeWithoutResult(s -> {
+                    // Shorter than PostgreSQL's deadlock check (1 second), so the other side is never the one cancelled.
+                    db.sql("set local lock_timeout = '250ms'").update();
+                    db.sql("truncate ticket_scans, refunds, payments, booking_seats, bookings, coupons, shows, events, venues, users").update();
+                    fill();
+                });
+                return;
+            } catch (DataAccessException e) {
+                if (!tablesInUse(e) || attempt == RESET_ATTEMPTS) {
+                    throw e;
+                }
+                log.info("The tables are in use, so the reset will be tried again");
+                LockSupport.parkNanos(Duration.ofMillis(50).toNanos());
+            }
+        }
+    }
+
+    /** Spring has no exception of its own for a lock timeout, so this looks at the PostgreSQL code. */
+    private static boolean tablesInUse(DataAccessException e) {
+        return e.getMostSpecificCause() instanceof SQLException sql
+                && ("55P03".equals(sql.getSQLState()) || "40P01".equals(sql.getSQLState()));
     }
 
     private void fill() {
